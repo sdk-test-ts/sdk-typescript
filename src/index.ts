@@ -212,6 +212,14 @@ export class ProoflineClient extends Operations {
     throw paginationLimit("the review collection exceeds maxPages");
   }
 
+  /**
+   * Polls a review until it reaches a terminal state or `timeoutMs` elapses.
+   *
+   * After at least one successful poll, up to 6 consecutive transient poll
+   * failures (`urn:proofline:sdk:transport`, HTTP 502, or HTTP 504) are
+   * retried after 1s, 2s, 4s, 8s, 16s, and 32s delays within the remaining
+   * deadline. A failure on the first poll is thrown as before.
+   */
   async waitForReview(
     orgId: string,
     reviewId: string,
@@ -224,6 +232,7 @@ export class ProoflineClient extends Operations {
     const url = this.#transport.reviewUrl(orgId, reviewId);
     let review: Review | null = null;
     let interval = 5_000;
+    let transientFailures = 0;
     for (;;) {
       if (performance.now() >= deadline)
         return outcome(
@@ -261,9 +270,29 @@ export class ProoflineClient extends Operations {
             review,
             "the review did not finish before timeoutMs",
           );
+        const delay = TRANSIENT_POLL_DELAYS_MS[transientFailures];
+        if (
+          review !== null &&
+          delay !== undefined &&
+          isTransientPollFailure(error)
+        ) {
+          const now = performance.now();
+          if (now >= deadline) throw error;
+          if (now + delay >= deadline)
+            return outcome(
+              "TIMED_OUT",
+              url,
+              review,
+              "the review did not finish before timeoutMs",
+            );
+          transientFailures += 1;
+          await sleep(delay);
+          continue;
+        }
         throw error;
       }
       validateReview(review, reviewId);
+      transientFailures = 0;
       const status = terminal(review);
       if (status !== null)
         return outcome(
@@ -290,6 +319,15 @@ import { ProoflineError } from "./transport.js";
 
 function protocol(detail: string): ProoflineError {
   return new ProoflineError(0, "urn:proofline:sdk:invalid-response", detail);
+}
+
+function isTransientPollFailure(error: unknown): boolean {
+  return (
+    error instanceof ProoflineError &&
+    (error.type === "urn:proofline:sdk:transport" ||
+      error.status === 502 ||
+      error.status === 504)
+  );
 }
 
 // A caller's bound, not a server fault: the collection continues past it.
@@ -320,6 +358,7 @@ const KNOWN_ASSESSMENTS = new Set([
   "STOPPED",
   "EXCLUDED",
 ]);
+const TRANSIENT_POLL_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
 const WITHHELD_MARKER = "[withheld: environment value]";
 
 function isObject(value: unknown): value is Record<string, unknown> {
